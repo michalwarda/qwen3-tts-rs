@@ -20,8 +20,8 @@ use std::path::Path;
 
 use models::talker::{Language, Speaker, TalkerConfig};
 use qwen3_tts::{
-    device_info, generation, models, parse_device, tokenizer, AudioBuffer, ModelType,
-    ParsedModelConfig, Qwen3TTS, SynthesisOptions,
+    device_info, generation, models, parse_device, tokenizer, AudioBuffer, ClonedVoice,
+    DesignedVoice, ModelType, ParsedModelConfig, Qwen3TTS, SynthesisOptions, Voice,
 };
 
 /// Generate reference audio with deterministic seed for comparison
@@ -94,6 +94,10 @@ struct Args {
     #[arg(long)]
     instruct: Option<String>,
 
+    /// Load voice from a .voice file
+    #[arg(long)]
+    voice: Option<String>,
+
     /// Reference audio WAV file for voice cloning (x_vector_only mode)
     #[arg(long)]
     ref_audio: Option<String>,
@@ -105,6 +109,10 @@ struct Args {
     /// Use x_vector_only mode (speaker embedding only, no ICL)
     #[arg(long)]
     x_vector_only: bool,
+
+    /// Save the created voice to a .voice file
+    #[arg(long)]
+    save_voice: Option<String>,
 
     /// Repetition penalty (1.0 = disabled, 1.05 = Python default)
     #[arg(long, default_value_t = 1.05)]
@@ -158,6 +166,22 @@ fn resolve_output_path(args: &Args, max_frames: usize) -> Result<std::path::Path
     Ok(path)
 }
 
+fn voice_name_from_path(path: &str) -> String {
+    Path::new(path)
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .map(|stem| stem.to_string())
+        .unwrap_or_else(|| "custom_voice".to_string())
+}
+
+fn maybe_save_voice(path: &Option<String>, voice: &Voice) -> Result<()> {
+    if let Some(path) = path {
+        voice.save(path)?;
+        println!("Saved voice to: {}", path);
+    }
+    Ok(())
+}
+
 /// Validate CLI arg combinations and bail early on contradictory flags.
 fn validate_args(args: &Args) -> Result<()> {
     // --instruct and --ref-audio are mutually exclusive
@@ -166,6 +190,14 @@ fn validate_args(args: &Args) -> Result<()> {
             "--instruct and --ref-audio are mutually exclusive.\n  \
              --instruct is for VoiceDesign models (text-described voices).\n  \
              --ref-audio is for Base models (voice cloning from reference audio)."
+        );
+    }
+
+    // --voice is mutually exclusive with --instruct / --ref-audio
+    if args.voice.is_some() && (args.instruct.is_some() || args.ref_audio.is_some()) {
+        anyhow::bail!(
+            "--voice is mutually exclusive with --instruct and --ref-audio.\n  \
+             Use --voice to load a saved .voice file, or use --instruct/--ref-audio to create one."
         );
     }
 
@@ -190,12 +222,25 @@ fn validate_args(args: &Args) -> Result<()> {
         );
     }
 
+    // --x-vector-only only applies to ref-audio cloning
+    if args.x_vector_only && args.voice.is_some() {
+        anyhow::bail!("--x-vector-only requires --ref-audio (voice cloning mode)");
+    }
+
     // --custom-voice + --ref-audio: CustomVoice models don't have a speaker encoder
     if args.custom_voice && args.ref_audio.is_some() {
         anyhow::bail!(
             "--custom-voice and --ref-audio are incompatible.\n  \
              CustomVoice models use preset speakers (--speaker), not voice cloning.\n  \
              Use a Base model for voice cloning with reference audio."
+        );
+    }
+
+    // --compare only works in the preset speaker path (low-level generation)
+    if args.compare && args.voice.is_some() {
+        anyhow::bail!(
+            "--compare is only supported in the preset speaker code path.\n  \
+             Loading voices uses the high-level API which doesn't emit comparison data."
         );
     }
 
@@ -243,6 +288,18 @@ fn run_voice_clone(args: &Args) -> Result<()> {
 
     // Create voice clone prompt (x_vector_only or ICL depending on --ref-text)
     let prompt = model.create_voice_clone_prompt(&ref_audio, args.ref_text.as_deref())?;
+
+    if args.save_voice.is_some() {
+        let name = voice_name_from_path(args.save_voice.as_ref().unwrap());
+        let voice = Voice::Cloned(ClonedVoice {
+            name,
+            speaker_embedding: prompt.speaker_embedding.clone(),
+            ref_codes: prompt.ref_codes.clone(),
+            ref_text: args.ref_text.clone(),
+            ref_text_ids: prompt.ref_text_ids.clone(),
+        });
+        maybe_save_voice(&args.save_voice, &voice)?;
+    }
 
     // Debug: print ref_codes info if ICL mode
     if let Some(ref codes) = &prompt.ref_codes {
@@ -325,6 +382,15 @@ fn run_voice_design(args: &Args) -> Result<()> {
         );
     }
 
+    if args.save_voice.is_some() {
+        let name = voice_name_from_path(args.save_voice.as_ref().unwrap());
+        let voice = Voice::Designed(DesignedVoice {
+            name,
+            description: instruct.clone(),
+        });
+        maybe_save_voice(&args.save_voice, &voice)?;
+    }
+
     let language: Language = args.language.parse()?;
     let max_frames = max_frames_from_args(args);
 
@@ -354,6 +420,57 @@ fn run_voice_design(args: &Args) -> Result<()> {
     Ok(())
 }
 
+/// Voice file path: loads a .voice file and synthesizes with it.
+fn run_voice_file(args: &Args) -> Result<()> {
+    let voice_path = args.voice.as_ref().expect("--voice required");
+
+    println!("=== Voice File Generation ===");
+    println!("Text: {}", args.text);
+    println!("Voice file: {}", voice_path);
+    println!("Seed: {}", args.seed);
+
+    let device = parse_device(&args.device)?;
+    println!("Device: {}", device_info(&device));
+    let model = Qwen3TTS::from_pretrained_with_tokenizer(
+        &args.model_dir,
+        args.tokenizer_dir.as_deref(),
+        device,
+    )?;
+
+    let voice = Voice::load(voice_path, model.device())?;
+    println!("Voice name: {}", voice.name());
+
+    if args.save_voice.is_some() {
+        maybe_save_voice(&args.save_voice, &voice)?;
+    }
+
+    let language: Language = args.language.parse()?;
+    let max_frames = max_frames_from_args(args);
+    let options = SynthesisOptions {
+        max_length: max_frames,
+        temperature: args.temperature,
+        top_k: args.top_k,
+        top_p: args.top_p,
+        repetition_penalty: args.repetition_penalty,
+        seed: Some(args.seed),
+        ..Default::default()
+    };
+
+    println!("Generating up to {} frames...", max_frames);
+    let audio = model.synthesize_with(&args.text, &voice, language, Some(options))?;
+    println!(
+        "Generated: {:.2}s, {} samples",
+        audio.duration(),
+        audio.len()
+    );
+
+    let output_path = resolve_output_path(args, max_frames)?;
+    audio.save(&output_path)?;
+    println!("Saved WAV to: {}", output_path.display());
+    println!("Generation complete!");
+    Ok(())
+}
+
 fn main() -> Result<()> {
     // Use chrome tracing when `profiling` feature is active, otherwise plain fmt.
     let _profiling_guard = qwen3_tts::profiling::init();
@@ -363,6 +480,10 @@ fn main() -> Result<()> {
 
     let args = Args::parse();
     validate_args(&args)?;
+
+    if args.voice.is_some() {
+        return run_voice_file(&args);
+    }
 
     // Voice clone path: when --ref-audio is provided, use the high-level API
     if args.ref_audio.is_some() {
@@ -514,6 +635,11 @@ fn main() -> Result<()> {
     let speaker: Speaker = args.speaker.parse()?;
     let language: Language = args.language.parse()?;
     println!("\nSpeaker: {:?}, Language: {:?}", speaker, language);
+
+    if args.save_voice.is_some() {
+        let voice = Voice::Preset { speaker };
+        maybe_save_voice(&args.save_voice, &voice)?;
+    }
 
     // Build trailing text embeddings:
     //   remaining text tokens (all except first) projected + tts_eos

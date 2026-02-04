@@ -89,6 +89,7 @@ pub mod hub;
 pub mod models;
 pub mod profiling;
 pub mod tokenizer;
+pub mod voice;
 
 use anyhow::Result;
 use candle_core::{DType, Device, IndexOp, Tensor};
@@ -115,6 +116,7 @@ pub use models::{
     CodePredictor, CodePredictorConfig, ModelType, ParsedModelConfig, SpeakerEncoderConfig,
     TalkerConfig, TalkerModel,
 };
+pub use voice::{ClonedVoice, DesignedVoice, Voice};
 
 /// A sequence of codec frames, where each frame contains 16 codebook values
 /// (1 semantic + 15 acoustic, formatted as `[semantic, acoustic_0..14]`).
@@ -1078,7 +1080,79 @@ impl Qwen3TTS {
         StreamingSession::new(self, &input_ids, speaker, language, options)
     }
 
+    /// Synthesize speech using a unified voice type.
+    pub fn synthesize_with(
+        &self,
+        text: &str,
+        voice: &Voice,
+        language: Language,
+        options: Option<SynthesisOptions>,
+    ) -> Result<AudioBuffer> {
+        match voice {
+            Voice::Preset { speaker } => {
+                self.synthesize_with_voice(text, *speaker, language, options)
+            }
+            Voice::Designed(voice) => {
+                self.synthesize_voice_design(text, &voice.description, language, options)
+            }
+            Voice::Cloned(voice) => {
+                let prompt = self.cloned_voice_to_prompt(voice)?;
+                self.synthesize_voice_clone(text, &prompt, language, options)
+            }
+        }
+    }
+
+    /// Create a streaming synthesis session with a unified voice type.
+    ///
+    /// Streaming is currently supported only for preset speakers.
+    pub fn synthesize_streaming_with(
+        &self,
+        text: &str,
+        voice: &Voice,
+        language: Language,
+        options: SynthesisOptions,
+    ) -> Result<StreamingSession<'_>> {
+        match voice {
+            Voice::Preset { speaker } => {
+                self.synthesize_streaming(text, *speaker, language, options)
+            }
+            Voice::Designed(_) | Voice::Cloned(_) => {
+                anyhow::bail!("Streaming synthesis is only supported for preset speakers")
+            }
+        }
+    }
+
     // ── Voice cloning API ─────────────────────────────────────────────────
+
+    /// Create a reusable cloned voice from reference audio.
+    pub fn create_voice(
+        &self,
+        name: &str,
+        ref_audio: &AudioBuffer,
+        ref_text: Option<&str>,
+    ) -> Result<Voice> {
+        let prompt = self.create_voice_clone_prompt(ref_audio, ref_text)?;
+        let VoiceClonePrompt {
+            speaker_embedding,
+            ref_codes,
+            ..
+        } = prompt;
+        Ok(Voice::Cloned(ClonedVoice {
+            name: name.to_string(),
+            speaker_embedding,
+            ref_codes,
+            ref_text: ref_text.map(|text| text.to_string()),
+            ref_text_ids: None,
+        }))
+    }
+
+    /// Create a reusable designed voice from a text description.
+    pub fn create_voice_from_description(&self, name: &str, description: &str) -> Result<Voice> {
+        Ok(Voice::Designed(DesignedVoice {
+            name: name.to_string(),
+            description: description.to_string(),
+        }))
+    }
 
     /// Create a voice clone prompt from reference audio.
     ///
@@ -1148,6 +1222,26 @@ impl Qwen3TTS {
         Ok(VoiceClonePrompt {
             speaker_embedding,
             ref_codes,
+            ref_text_ids,
+        })
+    }
+
+    fn cloned_voice_to_prompt(&self, voice: &ClonedVoice) -> Result<VoiceClonePrompt> {
+        let ref_text_ids = if voice.ref_codes.is_some() {
+            if let Some(ids) = &voice.ref_text_ids {
+                Some(ids.clone())
+            } else if let Some(text) = voice.ref_text.as_deref() {
+                Some(self.text_tokenizer.encode(text)?)
+            } else {
+                anyhow::bail!("Cloned voice includes ref_codes but no ref_text or ref_text_ids")
+            }
+        } else {
+            None
+        };
+
+        Ok(VoiceClonePrompt {
+            speaker_embedding: voice.speaker_embedding.clone(),
+            ref_codes: voice.ref_codes.clone(),
             ref_text_ids,
         })
     }

@@ -8,7 +8,7 @@
 //! ```
 
 use anyhow::Result;
-use qwen3_tts::{AudioBuffer, Language, Qwen3TTS, Speaker, SynthesisOptions};
+use qwen3_tts::{AudioBuffer, Language, Qwen3TTS, Speaker, SynthesisOptions, Voice};
 use std::env;
 
 fn main() -> Result<()> {
@@ -91,6 +91,22 @@ fn main() -> Result<()> {
                 audio.duration()
             );
         }
+
+        // Save and reuse a cloned voice
+        let voice = model.create_voice("apollo", &ref_audio, None)?;
+        voice.save("apollo.voice")?;
+        let voice = Voice::load("apollo.voice", model.device())?;
+        let audio = model.synthesize_with(
+            "Reusing a saved voice file.",
+            &voice,
+            Language::English,
+            None,
+        )?;
+        audio.save("output_clone_saved.wav")?;
+        println!(
+            "Clone (saved): {:.2}s → output_clone_saved.wav",
+            audio.duration()
+        );
     } else {
         println!("Skipping voice cloning (no speaker encoder in this model)");
     }

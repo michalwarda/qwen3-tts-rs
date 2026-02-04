@@ -1284,4 +1284,38 @@ mod voice_clone_tests {
             output.duration()
         );
     }
+
+    #[test]
+    fn test_voice_file_roundtrip_cloned() {
+        use candle_core::{DType, Device, Tensor};
+        use qwen3_tts::{ClonedVoice, Voice};
+        use tempfile::tempdir;
+
+        let device = Device::Cpu;
+        let embedding = Tensor::zeros(1024, DType::F32, &device).unwrap();
+        let ref_codes = Tensor::zeros((2, 16), DType::U32, &device).unwrap();
+
+        let voice = Voice::Cloned(ClonedVoice {
+            name: "roundtrip".to_string(),
+            speaker_embedding: embedding,
+            ref_codes: Some(ref_codes),
+            ref_text: Some("hello".to_string()),
+            ref_text_ids: None,
+        });
+
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("roundtrip.voice");
+        voice.save(&path).unwrap();
+
+        let loaded = Voice::load(&path, &device).unwrap();
+        match loaded {
+            Voice::Cloned(loaded) => {
+                assert_eq!(loaded.name, "roundtrip");
+                assert_eq!(loaded.ref_text.as_deref(), Some("hello"));
+                assert!(loaded.ref_codes.is_some());
+                assert_eq!(loaded.speaker_embedding.dims(), vec![1024]);
+            }
+            _ => panic!("Expected cloned voice"),
+        }
+    }
 }
