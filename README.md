@@ -232,6 +232,60 @@ fn main() -> anyhow::Result<()> {
 }
 ```
 
+### Reusable voices (.voice files)
+
+You can persist voices to a single `.voice` file (safetensors + metadata) and reuse them across prompts.
+
+```rust
+use qwen3_tts::{AudioBuffer, Language, Qwen3TTS, Voice, auto_device};
+
+fn main() -> anyhow::Result<()> {
+    let device = auto_device()?;
+    let model = Qwen3TTS::from_pretrained("path/to/base_model", device)?;
+
+    let ref_audio = AudioBuffer::load("reference_voice.wav")?;
+    let voice = model.create_voice("alice", &ref_audio, None)?;
+    voice.save("alice.voice")?;
+
+    let voice = Voice::load("alice.voice", model.device())?;
+    let audio = model.synthesize_with(
+        "Reusing a saved voice.",
+        &voice,
+        Language::English,
+        None,
+    )?;
+    audio.save("reused_voice.wav")?;
+    Ok(())
+}
+```
+
+You can also persist a text-designed voice and reuse it later:
+
+```rust
+use qwen3_tts::{Language, Qwen3TTS, Voice, auto_device};
+
+fn main() -> anyhow::Result<()> {
+    let device = auto_device()?;
+    let model = Qwen3TTS::from_pretrained("path/to/voicedesign_model", device)?;
+
+    let voice = model.create_voice_from_description(
+        "radio_host",
+        "A confident radio host with crisp diction",
+    )?;
+    voice.save("radio_host.voice")?;
+
+    let voice = Voice::load("radio_host.voice", model.device())?;
+    let audio = model.synthesize_with(
+        "This is your nightly update.",
+        &voice,
+        Language::English,
+        None,
+    )?;
+    audio.save("radio_host.wav")?;
+    Ok(())
+}
+```
+
 ### With custom options
 
 ```rust
@@ -350,6 +404,19 @@ cargo run --release --features cli --bin generate_audio -- \
   --instruct "A cheerful young female voice with high pitch and energetic tone" \
   --language english
 
+# Save a created voice to a .voice file
+cargo run --release --features cli --bin generate_audio -- \
+  --model-dir path/to/base \
+  --text "Hello world" \
+  --ref-audio reference.wav \
+  --save-voice alice.voice
+
+# Reuse a saved voice
+cargo run --release --features cli --bin generate_audio -- \
+  --model-dir path/to/voicedesign \
+  --text "Hello again" \
+  --voice alice.voice
+
 # Reproducible generation with fixed seed
 cargo run --release --features cli --bin generate_audio -- \
   --model-dir path/to/model \
@@ -369,6 +436,8 @@ cargo run --release --features cli --bin generate_audio -- \
 | `--ref-audio` | | Reference audio WAV for voice cloning (Base only) |
 | `--ref-text` | | Reference transcript for ICL voice cloning (requires `--ref-audio`) |
 | `--x-vector-only` | | Speaker embedding only, no ICL (use with `--ref-audio`) |
+| `--voice` | | Load voice from a `.voice` file |
+| `--save-voice` | | Save the created voice to a `.voice` file |
 | `--output` | | Output WAV file path (overrides default naming) |
 | `--device` | `auto` | Device: `auto`, `cpu`, `cuda`, `cuda:N`, `metal` |
 | `--duration` | | Max duration in seconds (overrides --frames) |
